@@ -1,25 +1,51 @@
-# blood-kv: a Redis-compatible server in Blood, measured against Redis
+# blood-kv: Redis-compatible servers in Blood and Rattle, measured against Redis
 
-A build-in-public experiment: the same Redis-style key-value server written in
-[Blood](https://github.com/anomalyco/blood) (Anomaly's new systems language, pre-alpha), in
-[Rattle](https://github.com/anthropics/rattle) (Anthropic's verified Rust dialect, research
-preview) and in Rust, measured against real Redis and Valkey with `redis-benchmark`.
+A build-in-public experiment. I wrote the same small Redis-style key-value server in
+[Blood](https://github.com/anomalyco/blood) (Anomaly's new systems language, pre-alpha) and in
+Rust, then compiled the Rust with [Rattle](https://github.com/anthropics/rattle) (Anthropic's
+verified Rust dialect, research preview). All three ran against real Redis 7.0 and Valkey 7.2
+under `redis-benchmark` on one machine.
 
-Neither server is meant for production. They exist to see how a brand-new language does on a
-throughput-heavy job.
+None of these servers is meant for production. They exist to see how two brand-new languages do
+on a throughput-heavy job.
+
+## Results at a glance
+
+GET requests per second, median of 4 rounds. Gaps under about 20% are noise on this machine.
+
+| Server | 16 commands per trip | One command at a time | Memory per key |
+|---|---|---|---|
+| **rattle-kv** (Rattle) | **1.12M** (1.51× Redis) | 144k (1.01×) | 276 B |
+| rust-kv (Rust, mio) | 945k (1.27×) | 118k (0.82×) | 288 B |
+| **blood-kv** (Blood) | **857k** (1.15×) | 130k (0.91×) | 277 B |
+| Valkey 7.2 | 791k (1.06×) | 157k (1.10×) | 209 B |
+| Redis 7.0 | 745k | 143k | 209 B |
+
+- **Pipelined, the new languages lead.** Rattle was 1.51× Redis on GET and 1.57× on SET.
+- **One at a time, it's a tie.** System calls dominate, so the language barely matters.
+- **Big replies and many keys:** LRANGE of 100 items was about 2× Redis in all three small
+  servers, and MSET of 10 keys was up to 2.36× (Rattle).
+- **Redis packs memory tighter:** about 209 bytes per key against 276 to 288.
+
+**Why?** Mostly because these servers do less than Redis: plain Rust also beat it by 1.27×.
+The languages add the rest: no garbage collector or reference counts, Blood's inline small
+strings and per-thread allocator, and Rattle's own x86-64 backend with raw epoll calls. See
+[`docs/WHY-FASTER.md`](docs/WHY-FASTER.md).
 
 ## What's here
 
 | Folder | What it is |
 |---|---|
-| `blood-kv/` | The Blood server (`main.blood`, about 1,100 lines including tests). Blood 0.0.25. |
+| `blood-kv/` | The Blood server (`main.blood`, about 1,160 lines including 7 tests). Blood 0.0.25. |
 | `rattle-kv/` | The same server in Rattle's Rust dialect: rust-kv's protocol and store code, with an epoll loop on `std::os::linux`. |
-| `rust-kv/` | The same server in Rust (about 700 lines), using `mio`. The baseline. |
+| `rust-kv/` | The same server in Rust (about 700 lines), using `mio`. The control. |
 | `scripts/build-rattle.sh` | Builds rattle-kv with a Rattle compiler and no Bazel. |
 | `scripts/conformance.sh` | Sends 60 commands to a server and to real Redis and compares every reply. |
 | `scripts/bench.py` | The benchmark harness. |
 | `scripts/summarize.py` | Turns raw results into median tables. |
 | `results/` | Raw JSON from each run and the summary tables. |
+| `docs/` | Results, architecture and why the new languages ran faster. |
+| `scripts/make_page.py`, `scripts/page_template.html` | Builds the HTML report from the results. |
 
 ## Read more
 
@@ -31,7 +57,7 @@ throughput-heavy job.
 
 ## The servers
 
-Both servers copy Redis's own design: one thread, non-blocking sockets, one epoll queue, a
+All three servers copy Redis's own design: one thread, non-blocking sockets, one epoll queue, a
 buffer in and a buffer out per client, and one hash map for all keys. That keeps the comparison
 about the language and its standard library, not about the architecture.
 
@@ -107,8 +133,8 @@ python3 scripts/summarize.py results/run.json results/memory.json
 ## Results
 
 `results/results.md` has every table, from `results/run3.json` (all five servers, four rounds).
-Pipelined GETs per second: Rattle 1.12M, Rust 0.94M, Blood 0.86M, Valkey 0.79M, Redis 0.74M.
-One request at a time, Redis wins or ties. Rounds varied by up to 40% on this shared VM, so treat
+The scorecard and CPU time per request are in [`docs/RESULTS.md`](docs/RESULTS.md).
+One request at a time, Valkey was fastest and Rattle tied Redis. Rounds varied by up to 40% on this shared VM, so treat
 gaps under about 20% as ties. `run1.json` and `run2.json` are earlier runs without Rattle.
 
 ## License
