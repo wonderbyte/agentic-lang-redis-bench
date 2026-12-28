@@ -54,6 +54,22 @@ ul.src{padding-left:1.1em;max-width:80ch}ul.src li{margin-bottom:6px}a{color:inh
 .dark{background:#0c0d10;color:#eef0f6;--ink:#eef0f6;--mute:#a3a9b8;--line:#2c3450;--pale:#161a26;--bg:#0c0d10}
 .mem .row{display:grid;grid-template-columns:minmax(0,8em) minmax(0,1fr);gap:14px;align-items:center;padding:7px 0;border-top:1px solid var(--line)}
 @media(max-width:600px){table{font-size:13px}.scroll .name{position:sticky;inset-inline-start:0;width:36vw;background:var(--bg)}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal}.stack td:empty{display:none}}
+
+th.o{color:var(--rs)}
+.score td{min-width:9em}.score td span{display:block;font-weight:400;color:var(--mute);font-size:13px}
+.score td em{display:block;font-style:normal;font-size:13px;margin-top:2px;color:var(--mute)}
+.score td em.g2{color:light-dark(#0f7a3d,#5fd38d);font-weight:600}.score td em.g3{color:var(--blt);font-weight:600}.score td em.g1{color:var(--ink)}
+.score td,.arch td{text-align:start}.score th,.arch th{text-align:start}
+.arch td{font-size:14px;min-width:11em}
+.flow{background:var(--pale);padding:clamp(10px,2vw,20px);margin-top:18px}.flow svg{width:100%;height:auto;display:block}
+.flow .stg rect{fill:var(--bg);stroke:var(--ink);stroke-width:1.5}
+.flow text{fill:var(--mute);font:15px Inter,system-ui,sans-serif}.flow text.h{fill:var(--ink);font:600 19px "Space Grotesk",sans-serif}.flow text.lab{fill:var(--ink);font:600 16px Inter,sans-serif}
+.flow .ln{stroke:var(--line);stroke-width:2;stroke-dasharray:4 6;fill:none}
+.flow .one circle{fill:var(--bl)}.flow .many circle{fill:var(--co)}
+.flow .mv{animation:trip 4.8s cubic-bezier(.45,0,.55,1) infinite}
+@keyframes trip{0%{transform:translateX(0)}8%{transform:translateX(122px)}22%{transform:translateX(122px)}30%{transform:translateX(375px)}44%{transform:translateX(375px)}52%{transform:translateX(628px)}62%{transform:translateX(628px)}70%{transform:translateX(881px)}86%{transform:translateX(881px)}100%{transform:translateX(1130px)}}
+@media(prefers-reduced-motion:reduce){.flow .mv{animation:none;transform:translateX(628px)}}
+.take1{border-top:3px solid var(--ink);padding-top:10px}
 </style><script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script></head><body>
 <div class="strip"><div><span>Building in public · Mahi Shetty</span><span>28 December 2026</span></div></div>
 <header class="band">
@@ -70,17 +86,67 @@ ul.src{padding-left:1.1em;max-width:80ch}ul.src li{margin-bottom:6px}a{color:inh
 <p class="note">Median of __ROUNDS__ rounds after a warm-up, on one cloud VM with 4 vCPUs, all over loopback. Rounds varied by up to 40% on this shared machine, so treat a gap under about 20% as a tie. This run fell in a slow hour, about 30% below an earlier one, so compare servers within it. Method and caveats below.</p>
 </div>
 </header>
-<nav class="scroll" aria-label="Sections"><a href="#built">What I built</a><a href="#results">All results</a><a href="#why">Why the gaps</a><a href="#rattle">Getting Rattle</a><a href="#method">Method</a><a href="#src">Sources</a></nav>
+<nav class="scroll" aria-label="Sections"><a href="#score">Scorecard</a><a href="#built">How they’re built</a><a href="#results">All results</a><a href="#why">Why the gaps</a><a href="#rattle">Getting Rattle</a><a href="#method">Method</a><a href="#src">Sources</a></nav>
+
+<section class="band" id="score">
+<h2>Scorecard</h2>
+<p class="lede">Each server against Redis on the things that matter for a key-value store. Ahead or behind means a gap of more than 20%, the noise on this machine. Anything closer is even.</p>
+<div class="scroll"><table class="score">
+<thead><tr><th>What</th><th>Redis 7.0</th><th class="b">blood-kv</th><th class="r">rattle-kv</th><th class="o">rust-kv</th></tr></thead>
+<tbody>
+<tr><td>Pipelined GET<span>16 commands per trip</span></td><td>745k/s<em class="g0">Baseline</em></td><td>857k/s<em class="g1">Even, 1.15×</em></td><td>1.12M/s<em class="g2">Ahead, 1.51×</em></td><td>945k/s<em class="g2">Ahead, 1.27×</em></td></tr>
+<tr><td>One GET at a time<span>wait for each reply</span></td><td>143k/s<em class="g0">Baseline</em></td><td>130k/s<em class="g1">Even, 0.91×</em></td><td>144k/s<em class="g1">Even, 1.01×</em></td><td>118k/s<em class="g1">Even, 0.82×</em></td></tr>
+<tr><td>Big replies<span>LRANGE of 100, pipelined</span></td><td>182k/s<em class="g0">Baseline</em></td><td>357k/s<em class="g2">Ahead, 1.97×</em></td><td>329k/s<em class="g2">Ahead, 1.81×</em></td><td>370k/s<em class="g2">Ahead, 2.04×</em></td></tr>
+<tr><td>p99 latency<span>pipelined GET</span></td><td>1.54 ms<em class="g0">Baseline</em></td><td>1.79 ms<em class="g1">Even, 16% slower</em></td><td>1.23 ms<em class="g1">Even, 20% faster</em></td><td>1.14 ms<em class="g2">Ahead, 26% faster</em></td></tr>
+<tr><td>Memory per key<span>950k keys, 100-byte values</span></td><td>209 B<em class="g0">Baseline</em></td><td>277 B<em class="g3">Behind, +33%</em></td><td>276 B<em class="g3">Behind, +32%</em></td><td>288 B<em class="g3">Behind, +38%</em></td></tr>
+<tr><td>Safe with keys from strangers<span>hash flooding</span></td><td>Yes<em class="g0">Seeded SipHash</em></td><td>No<em class="g3">std.Map has no seed</em></td><td>Yes<em class="g1">Seeded SipHash</em></td><td>Yes<em class="g1">Seeded SipHash</em></td></tr>
+<tr><td>Features<span></span></td><td>Everything<em class="g0">Persistence, replication, 200+ commands</em></td><td>About 30 commands<em class="g3">In memory only</em></td><td>About 30 commands<em class="g3">In memory only</em></td><td>About 30 commands<em class="g3">In memory only</em></td></tr>
+<tr><td>Toolchain<span></span></td><td>C, jemalloc<em class="g0">Years in production</em></td><td>Blood 0.0.25<em class="g1">Official release, builds in 2.5 s</em></td><td>Rattle 3237c14<em class="g3">Unofficial compiler, no proofs</em></td><td>Rust 1.x, mio<em class="g1">Stable</em></td></tr>
+</tbody></table></div>
+<p class="note">Valkey 7.2 scored within a few percent of Redis everywhere, so it is left out here. It is in the full tables below.</p>
+</section>
 
 <section class="band" id="built">
 <h2>A small Redis, written the way Redis is written</h2>
 <p class="lede">To keep the test about the language and not the design, all three servers copy Redis’s own architecture. One thread, every socket non-blocking, and one epoll queue for all of them. Each client gets a buffer in and a buffer out, and every key lives in one hash map.</p>
-<div class="steps">
-<div><b>Wait</b>One epoll call returns every socket that is ready.</div>
-<div><b>Read</b>Bytes go into the client’s inbox. Half a command stays until the rest arrives.</div>
-<div><b>Answer</b>Each whole command runs against the map and its reply goes into the outbox.</div>
-<div><b>Write</b>The outbox is flushed. If the socket is full, wait for it to drain.</div>
+<h3 style="margin-top:26px">Why pipelining changes the result</h3>
+<div class="flow" role="img" aria-label="Animated diagram. Each request passes four stages: wait on epoll, read and parse, run against the hash map, write the reply. In the top lane one command makes the trip alone and pays three system calls. In the bottom lane sixteen commands share one trip and the same three system calls.">
+<svg viewBox="0 0 1000 300" aria-hidden="true">
+<g class="stg">
+<rect x="10" y="10" width="225" height="78"/><rect x="263" y="10" width="225" height="78"/><rect x="516" y="10" width="225" height="78"/><rect x="769" y="10" width="225" height="78"/>
+<text x="26" y="42" class="h">1  Wait</text><text x="26" y="70">epoll_wait · system call</text>
+<text x="279" y="42" class="h">2  Read and parse</text><text x="279" y="70">read() · system call</text>
+<text x="532" y="42" class="h">3  Run</text><text x="532" y="70">hash map lookup</text>
+<text x="785" y="42" class="h">4  Reply</text><text x="785" y="70">write() · system call</text>
+</g>
+<path class="ln" d="M10 170 H994 M10 260 H994"/>
+<text x="10" y="150" class="lab">One at a time: 1 command pays for 3 system calls</text>
+<text x="10" y="240" class="lab">Pipelined: 16 commands share the same 3 system calls</text>
+<g class="mv one"><circle cx="0" cy="170" r="11"/></g>
+<g class="mv many">
+<circle cx="0" cy="260" r="6"/><circle cx="-16" cy="260" r="6"/><circle cx="-32" cy="260" r="6"/><circle cx="-48" cy="260" r="6"/><circle cx="-64" cy="260" r="6"/><circle cx="-80" cy="260" r="6"/><circle cx="-96" cy="260" r="6"/><circle cx="-112" cy="260" r="6"/>
+<circle cx="-8" cy="248" r="6"/><circle cx="-24" cy="248" r="6"/><circle cx="-40" cy="248" r="6"/><circle cx="-56" cy="248" r="6"/><circle cx="-72" cy="248" r="6"/><circle cx="-88" cy="248" r="6"/><circle cx="-104" cy="248" r="6"/><circle cx="-120" cy="248" r="6"/>
+</g>
+</svg>
 </div>
+<div class="g2" style="margin-top:14px">
+<div class="take1"><p class="big">6.9 µs</p><p>Redis’s own CPU time per GET when each client sends one command and waits. Most of it is the three system calls, which cost about the same in every language, so all four servers land within about 20% of each other.</p></div>
+<div class="take1"><p class="big">1.3 µs</p><p>Redis’s CPU time per GET when 16 commands share a trip. The system calls are split 16 ways, so the work done per command decides the order: rattle-kv needs 0.88 µs, rust-kv 1.05 µs and blood-kv 1.16 µs.</p></div>
+</div>
+
+<h3 style="margin-top:30px">What is different inside each one</h3>
+<p class="lede">The four stages are the same in every server. What each language brings to them is not.</p>
+<div class="scroll"><table class="arch stack">
+<thead><tr><th>Stage</th><th>Redis 7.0</th><th class="b">blood-kv</th><th class="r">rattle-kv</th><th class="o">rust-kv</th></tr></thead>
+<tbody>
+<tr><td>1 · Wait</td><td>Its own <code>ae</code> loop on epoll, told again while data is waiting</td><td><code>std.sys.Poll</code> on epoll, told again while data is waiting</td><td>Raw epoll calls from <code>std::os::linux</code>, same mode</td><td><code>mio</code>, told only once, so each wake-up reads until the socket is empty: one extra <code>read()</code> per request</td></tr>
+<tr><td>2 · Read and parse</td><td>Full RESP parser, then a command table lookup, ACL check and stats on every command</td><td>A small RESP2 parser that borrows slices of the inbox, then a <code>match</code> on the name</td><td>Same parser and <code>match</code> as rust-kv, compiled by Rattle</td><td>A small RESP2 parser with the command name upper-cased on the stack</td></tr>
+<tr><td>3 · Run</td><td>A dict with seeded SipHash that rehashes in small steps; lists packed as listpacks</td><td><code>std.Map</code> with no seed, fast but open to key flooding; keys up to 23 bytes stored inline; copies the key on each lookup</td><td>Standard <code>HashMap</code> with seeded SipHash; lists as <code>VecDeque</code></td><td>Same as rattle-kv</td></tr>
+<tr><td>4 · Reply</td><td>Reply buffer plus a list of overflow blocks</td><td>One growing outbox per client; values written straight from the map without a copy</td><td>One outbox per client, written with raw <code>write()</code></td><td>One outbox per client through <code>mio</code></td></tr>
+<tr><td>Memory</td><td>jemalloc, with compact encodings for small values</td><td>Blood’s runtime: free lists and 16 KiB slabs per thread</td><td>Rattle’s own library allocator</td><td>glibc malloc</td></tr>
+</tbody></table></div>
+<p class="note">How this explains the numbers. The extra <code>read()</code> in mio is the likely reason rust-kv trails one request at a time, at 8.3 µs of CPU per GET against 6.9 µs for rattle-kv, which runs the same code. The key copy and per-event bookkeeping in blood-kv are the likely reason it needs about 0.7 µs more per GET. The two-fold wins on LRANGE and MSET most likely come from Redis doing more per item: unpacking each list entry and tracking every key it writes. These causes are read from CPU time and the code, not profiled.</p>
+
 <div class="g2">
 <div class="card blood"><h3>blood-kv, in Blood 0.0.25</h3>
 <ul>
@@ -118,6 +184,14 @@ ul.src{padding-left:1.1em;max-width:80ch}ul.src li{margin-bottom:6px}a{color:inh
 <section class="band" id="why">
 <h2>Why the gaps are where they are</h2>
 <div class="take" id="takes">__TAKES__</div>
+
+<h3 style="margin-top:30px">Why the new languages came out ahead</h3>
+<p class="lede">Mostly because my servers do less than Redis, and partly because of what the languages give you. Plain Rust on mio also beat Redis pipelined, by 1.27× on GET and 2.04× on LRANGE, so most of the lead isn’t special to Blood or Rattle.</p>
+<div class="take">
+<div><h3>Doing less than Redis</h3><p>Redis runs an ACL check, a command table lookup, stats and slow-log timing on every command, and bookkeeping for every key it writes. It also packs small lists tightly, so LRANGE has to unpack each item. These servers skip all of that. Those are real features, and adding them would cost some of the lead.</p></div>
+<div><h3>Blood</h3><p>Ownership is checked at compile time, with no garbage collector and no hidden reference counts. A <code>str</code> holds up to 23 bytes inline, so the benchmark’s 16-byte keys never touch the heap. Each thread reuses small blocks from its own free lists and slabs. It compiles through LLVM, with AVX2 on by default. The catch: <code>std.Map</code> has no hash seed, which is fast but not safe for keys from strangers.</p></div>
+<div><h3>Rattle</h3><p>It has its own x86-64 backend instead of LLVM. Its O3 preset specializes generic code as Rust does, and it built a 219 KB static binary that idled at 0.3 MB. rattle-kv also calls epoll directly, so part of its lead over rust-kv is the loop, not the compiler. This build kept Rust’s bounds and overflow checks. A proved build could drop them, but I haven’t measured one.</p></div>
+</div>
 </section>
 
 <section class="band dark" id="rattle">
