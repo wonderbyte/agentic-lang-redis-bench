@@ -21,6 +21,14 @@ throughput-heavy job.
 | `scripts/summarize.py` | Turns raw results into median tables. |
 | `results/` | Raw JSON from each run and the summary tables. |
 
+## Read more
+
+- [`docs/RESULTS.md`](docs/RESULTS.md): the scorecard, CPU time per request and the caveats.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): the four steps every server runs, why
+  pipelining changes the winner, and what differs inside each server.
+- [`docs/WHY-FASTER.md`](docs/WHY-FASTER.md): how much of the lead is the servers doing less than
+  Redis, and what Blood and Rattle themselves contribute.
+
 ## The servers
 
 Both servers copy Redis's own design: one thread, non-blocking sockets, one epoll queue, a
