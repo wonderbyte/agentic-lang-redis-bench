@@ -1,0 +1,1164 @@
+/// blood-kv: a small Redis-compatible (RESP2) key-value server, std only.
+///
+/// One thread, every socket non-blocking, one `std.sys.Poll` queue (epoll on Linux), the same
+/// shape as Redis's own single-threaded event loop. The loop is adapted from Blood's
+/// `skills/blood/examples/kqueue_server.blood`; the protocol, store and commands are new.
+///
+/// Commands: PING ECHO GET SET (EX/PX/NX/XX) DEL EXISTS INCR DECR INCRBY DECRBY APPEND STRLEN
+/// MSET MGET EXPIRE PEXPIRE TTL PTTL PERSIST LPUSH RPUSH LPOP RPOP LLEN LRANGE DBSIZE FLUSHALL
+/// FLUSHDB SELECT CONFIG COMMAND CLIENT INFO QUIT. Both RESP arrays and inline commands parse.
+///
+/// Not a production server: no persistence, no auth, keys must be UTF-8, expiry is lazy (checked
+/// when a key is touched), and limits are fixed.
+namespace blood_kv
+
+pub const LOOPBACK: u32 = 2130706433
+pub const ANY: u32 = 0
+
+/// The listener's token. Client tokens are their descriptor plus one.
+pub const LISTENER: u64 = 9223372036854775808
+
+/// Largest request a client may have buffered before it is cut off.
+pub const MAX_INBOX: u64 = 67108864
+/// Largest single bulk argument.
+pub const MAX_BULK: u64 = 536870912
+/// Most arguments in one command.
+pub const MAX_ARGS: u64 = 1048576
+/// Reply bytes queued for a client before it is cut off (it stopped reading).
+pub const MAX_OUTBOX: u64 = 268435456
+
+/// A stored value.
+pub enum Val {
+    Text { b: Vec<u8> }
+    List { l: std.VecDeque<Vec<u8>> }
+}
+
+/// A value and its deadline in milliseconds of `std.sys.Clock.now`; 0 means no deadline.
+pub struct Entry {
+    val: Val,
+    deadline: u64,
+}
+
+pub struct Conn {
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    closing: bool,
+}
+
+pub fn Conn.new() -> Conn {
+    Conn { inbox: std.bytes.Bytes.with_capacity(16384), outbox: std.bytes.Bytes.with_capacity(16384), closing: false }
+}
+
+pub struct Server {
+    data: Map<str, Entry>,
+    conns: Map<i32, Conn>,
+    args: Vec<std.bytes.Span>,
+}
+
+pub enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+pub fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+// Replies
+
+pub fn put_ok(mut out: std.bytes.Bytes) {
+    out.push_str("+OK\r\n")
+}
+
+pub fn put_simple(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('+')
+    out.push_str(s)
+    out.push_str("\r\n")
+}
+
+pub fn put_err(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('-')
+    out.push_str(s)
+    out.push_str("\r\n")
+}
+
+pub fn put_int(mut out: std.bytes.Bytes, n: i64) {
+    out.push_byte(':')
+    out.push_i64(n)
+    out.push_str("\r\n")
+}
+
+pub fn put_nil(mut out: std.bytes.Bytes) {
+    out.push_str("$-1\r\n")
+}
+
+pub fn put_array_len(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte('*')
+    out.push_u64(n)
+    out.push_str("\r\n")
+}
+
+pub fn put_bulk(mut out: std.bytes.Bytes, b: [u8]) {
+    out.push_byte('$')
+    out.push_u64(b.len())
+    out.push_str("\r\n")
+    out.push_bytes(b)
+    out.push_str("\r\n")
+}
+
+pub fn put_bulk_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('$')
+    out.push_u64(s.len())
+    out.push_str("\r\n")
+    out.push_str(s)
+    out.push_str("\r\n")
+}
+
+pub fn put_wrongtype(mut out: std.bytes.Bytes) {
+    put_err(mut out, "WRONGTYPE Operation against a key holding the wrong kind of value")
+}
+
+pub fn put_not_int(mut out: std.bytes.Bytes) {
+    put_err(mut out, "ERR value is not an integer or out of range")
+}
+
+pub fn put_arity(mut out: std.bytes.Bytes, name: str) {
+    out.push_str("-ERR wrong number of arguments for '")
+    out.push_str(name)
+    out.push_str("' command\r\n")
+}
+
+// Parsing
+
+/// What one parse attempt found at the front of the inbox.
+pub enum Parse {
+    /// A whole command; its arguments are in `args`; the next command starts at `next`.
+    Got { next: u64 }
+    /// Not all of the command has arrived yet.
+    Need
+    /// The bytes are not RESP; the connection is closed after the error is sent.
+    Bad { msg: str }
+}
+
+/// The decimal integer in `buf[from..to]`, with an optional leading `-`.
+pub fn parse_int(buf: [u8], from: u64, to: u64) -> Option<i64> {
+    if from >= to {
+        return .None
+    }
+    let neg = buf[from] == '-'
+    let start = if neg { from + 1 } else { from }
+    if start >= to || to - start > 18 {
+        return .None
+    }
+    let v: Option<i64> = loop (i: u64 = start, acc: i64 = 0) {
+        if i == to {
+            break .Some(acc)
+        }
+        let c = buf[i]
+        if c < '0' || c > '9' {
+            break .None
+        }
+        continue(i + 1, acc * 10 + (c - '0').to_i64())
+    }
+    match v {
+        .Some(n) => if neg { .Some(0 - n) } else { .Some(n) },
+        .None => .None,
+    }
+}
+
+/// The integer argument `s`.
+pub fn int_arg(buf: [u8], s: std.bytes.Span) -> Option<i64> {
+    let from = s.off.to_u64()
+    parse_int(buf, from, from + s.len.to_u64())
+}
+
+/// Parses one command at `buf[at..]` into `args`.
+pub fn parse(buf: [u8], at: u64, mut args: Vec<std.bytes.Span>) -> Parse {
+    args.clear()
+    let n = buf.len()
+    if at >= n {
+        return .Need
+    }
+    if buf[at] != '*' {
+        return parse_inline(buf, at, mut args)
+    }
+    let nl = std.bytes.find_byte(buf, at, n, '\n')
+    if nl == n {
+        if n - at > 65536 {
+            return .Bad("Protocol error: too big mbulk count string")
+        }
+        return .Need
+    }
+    if nl == at || buf[nl - 1] != '\r' {
+        return .Bad("Protocol error: expected CRLF")
+    }
+    let .Some(count) = parse_int(buf, at + 1, nl - 1) else {
+        return .Bad("Protocol error: invalid multibulk length")
+    }
+    if count <= 0 {
+        return .Got(nl + 1)
+    }
+    if count.to_u64() > MAX_ARGS {
+        return .Bad("Protocol error: invalid multibulk length")
+    }
+    loop (k: i64 = 0, pos: u64 = nl + 1) {
+        if k == count {
+            break .Got(pos)
+        }
+        if pos >= n {
+            break .Need
+        }
+        if buf[pos] != '$' {
+            break .Bad("Protocol error: expected '$'")
+        }
+        let hl = std.bytes.find_byte(buf, pos, n, '\n')
+        if hl == n {
+            break .Need
+        }
+        if buf[hl - 1] != '\r' {
+            break .Bad("Protocol error: expected CRLF")
+        }
+        let .Some(len) = parse_int(buf, pos + 1, hl - 1) else {
+            break .Bad("Protocol error: invalid bulk length")
+        }
+        if len < 0 || len.to_u64() > MAX_BULK {
+            break .Bad("Protocol error: invalid bulk length")
+        }
+        let body = hl + 1
+        let end = body + len.to_u64()
+        if end + 2 > n {
+            break .Need
+        }
+        if buf[end] != '\r' || buf[end + 1] != '\n' {
+            break .Bad("Protocol error: expected CRLF after bulk")
+        }
+        args.push(std.bytes.Span { off: body.to_u32(), len: len.to_u32() })
+        continue(k + 1, end + 2)
+    }
+}
+
+/// Parses a space-separated inline command line, as `redis-cli` and `nc` send.
+pub fn parse_inline(buf: [u8], at: u64, mut args: Vec<std.bytes.Span>) -> Parse {
+    let n = buf.len()
+    let nl = std.bytes.find_byte(buf, at, n, '\n')
+    if nl == n {
+        if n - at > 65536 {
+            return .Bad("Protocol error: too big inline request")
+        }
+        return .Need
+    }
+    let stop = if nl > at && buf[nl - 1] == '\r' { nl - 1 } else { nl }
+    loop (i: u64 = at, word: u64 = at, inword: bool = false) {
+        if i == stop {
+            if inword {
+                args.push(std.bytes.Span { off: word.to_u32(), len: (i - word).to_u32() })
+            }
+            break .Got(nl + 1)
+        }
+        let space = buf[i] == ' ' || buf[i] == '\t'
+        if space && inword {
+            args.push(std.bytes.Span { off: word.to_u32(), len: (i - word).to_u32() })
+            continue(i + 1, i + 1, false)
+        }
+        if !space && !inword {
+            continue(i + 1, i, true)
+        }
+        continue(i + 1, word, inword)
+    }
+}
+
+// The store
+
+/// Whether `e` has expired at `now_ms`.
+pub fn Entry.expired(e: Entry, now_ms: u64) -> bool {
+    e.deadline != 0 && e.deadline <= now_ms
+}
+
+/// Drops `key` if its deadline has passed. Returns whether it is still there.
+pub fn is_live(mut data: Map<str, Entry>, key: str, now_ms: u64) -> bool {
+    let dead = match data.get_view_str(key) {
+        .Some(e) => e.expired(now_ms),
+        .None => return false,
+    }
+    if dead {
+        let _ = data.remove(key)
+        return false
+    }
+    true
+}
+
+/// Copies `buf[s]` into an owned key, or `.None` when it isn't UTF-8.
+pub fn key_of(buf: [u8], s: std.bytes.Span) -> Option<str> {
+    let from = s.off.to_u64()
+    let to = from + s.len.to_u64()
+    try {
+        .Some(std.text.from_utf8_slice(buf[from..to])?)
+    } catch {
+        _ => .None,
+    }
+}
+
+pub fn view(buf: [u8], s: std.bytes.Span) -> [u8] {
+    let from = s.off.to_u64()
+    buf[from..from + s.len.to_u64()]
+}
+
+pub fn owned(buf: [u8], s: std.bytes.Span) -> Vec<u8> {
+    let from = s.off.to_u64()
+    let v = Vec.with_capacity(s.len.to_u64())
+    for i in from..from + s.len.to_u64() {
+        v.push(buf[i])
+    }
+    v
+}
+
+pub fn is_cmd(buf: [u8], s: std.bytes.Span, lit: str) -> bool {
+    let from = s.off.to_u64()
+    s.len.to_u64() == lit.len() && std.bytes.eq_ignore_ascii_case(buf, from, from + lit.len(), lit)
+}
+
+pub fn digits(n: i64) -> Vec<u8> {
+    let t = std.bytes.Bytes.with_capacity(20)
+    t.push_i64(n)
+    std.bytes.Bytes.into_vec(move t)
+}
+
+// Commands
+
+/// Runs the command in `args` (spans into `buf`), appending its reply to `out`. Returns false
+/// when the client asked to quit.
+pub fn exec(mut data: Map<str, Entry>, args: Vec<std.bytes.Span>, buf: [u8], mut out: std.bytes.Bytes, now_ms: u64) -> bool {
+    let argc = args.len()
+    if argc == 0 {
+        return true
+    }
+    let c = args[0]
+    if is_cmd(buf, c, "GET") {
+        if argc != 2 {
+            put_arity(mut out, "get")
+        } else {
+            cmd_get(mut data, buf, args[1], mut out, now_ms, false)
+        }
+    } else if is_cmd(buf, c, "SET") {
+        cmd_set(mut data, args, buf, mut out, now_ms)
+    } else if is_cmd(buf, c, "PING") {
+        if argc == 1 { put_simple(mut out, "PONG") } else { put_bulk(mut out, view(buf, args[1])) }
+    } else if is_cmd(buf, c, "INCR") || is_cmd(buf, c, "DECR") {
+        if argc != 2 {
+            put_arity(mut out, "incr")
+        } else {
+            let by: i64 = if is_cmd(buf, c, "DECR") { -1 } else { 1 }
+            cmd_incr(mut data, buf, args[1], by, mut out, now_ms)
+        }
+    } else if is_cmd(buf, c, "INCRBY") || is_cmd(buf, c, "DECRBY") {
+        if argc != 3 {
+            put_arity(mut out, "incrby")
+        } else {
+            match int_arg(buf, args[2]) {
+                .None => put_not_int(mut out),
+                .Some(by) => {
+                    let signed = if is_cmd(buf, c, "DECRBY") { 0 - by } else { by }
+                    cmd_incr(mut data, buf, args[1], signed, mut out, now_ms)
+                },
+            }
+        }
+    } else if is_cmd(buf, c, "LPUSH") || is_cmd(buf, c, "RPUSH") {
+        if argc < 3 {
+            put_arity(mut out, "push")
+        } else {
+            cmd_push(mut data, args, buf, is_cmd(buf, c, "LPUSH"), mut out, now_ms)
+        }
+    } else if is_cmd(buf, c, "LPOP") || is_cmd(buf, c, "RPOP") {
+        if argc != 2 {
+            put_arity(mut out, "pop")
+        } else {
+            cmd_pop(mut data, buf, args[1], is_cmd(buf, c, "LPOP"), mut out, now_ms)
+        }
+    } else if is_cmd(buf, c, "LRANGE") {
+        if argc != 4 {
+            put_arity(mut out, "lrange")
+        } else {
+            cmd_lrange(mut data, args, buf, mut out, now_ms)
+        }
+    } else if is_cmd(buf, c, "LLEN") {
+        if argc != 2 {
+            put_arity(mut out, "llen")
+        } else {
+            cmd_llen(mut data, buf, args[1], mut out, now_ms)
+        }
+    } else if is_cmd(buf, c, "MSET") {
+        if argc < 3 || argc % 2 == 0 {
+            put_arity(mut out, "mset")
+        } else {
+            for i in 0..(argc - 1) / 2 {
+                let k = args[1 + 2 * i]
+                let v = args[2 + 2 * i]
+                if key_of(buf, k) is .Some(key) {
+                    data.insert(move key, Entry { val: .Text(owned(buf, v)), deadline: 0 })
+                }
+            }
+            put_ok(mut out)
+        }
+    } else if is_cmd(buf, c, "MGET") {
+        if argc < 2 {
+            put_arity(mut out, "mget")
+        } else {
+            put_array_len(mut out, argc - 1)
+            for i in 1..argc {
+                cmd_get(mut data, buf, args[i], mut out, now_ms, true)
+            }
+        }
+    } else if is_cmd(buf, c, "DEL") || is_cmd(buf, c, "UNLINK") || is_cmd(buf, c, "EXISTS") {
+        if argc < 2 {
+            put_arity(mut out, "del")
+        } else {
+            let del = !is_cmd(buf, c, "EXISTS")
+            let hits = loop (i: u64 = 1, n: i64 = 0) {
+                if i == argc {
+                    break n
+                }
+                let found = match key_of(buf, args[i]) {
+                    .Some(key) => {
+                        let live = is_live(mut data, key, now_ms)
+                        if live && del {
+                            let _ = data.remove(key)
+                        }
+                        live
+                    },
+                    .None => false,
+                }
+                continue(i + 1, if found { n + 1 } else { n })
+            }
+            put_int(mut out, hits)
+        }
+    } else if is_cmd(buf, c, "EXPIRE") || is_cmd(buf, c, "PEXPIRE") {
+        if argc != 3 {
+            put_arity(mut out, "expire")
+        } else {
+            match int_arg(buf, args[2]) {
+                .None => put_not_int(mut out),
+                .Some(t) => {
+                    let ms = if is_cmd(buf, c, "EXPIRE") { t * 1000 } else { t }
+                    cmd_expire(mut data, buf, args[1], ms, mut out, now_ms)
+                },
+            }
+        }
+    } else if is_cmd(buf, c, "TTL") || is_cmd(buf, c, "PTTL") {
+        if argc != 2 {
+            put_arity(mut out, "ttl")
+        } else {
+            cmd_ttl(mut data, buf, args[1], is_cmd(buf, c, "TTL"), mut out, now_ms)
+        }
+    } else if is_cmd(buf, c, "PERSIST") {
+        if argc != 2 {
+            put_arity(mut out, "persist")
+        } else {
+            cmd_persist(mut data, buf, args[1], mut out, now_ms)
+        }
+    } else if is_cmd(buf, c, "APPEND") {
+        if argc != 3 {
+            put_arity(mut out, "append")
+        } else {
+            cmd_append(mut data, buf, args[1], args[2], mut out, now_ms)
+        }
+    } else if is_cmd(buf, c, "STRLEN") {
+        if argc != 2 {
+            put_arity(mut out, "strlen")
+        } else {
+            cmd_strlen(mut data, buf, args[1], mut out, now_ms)
+        }
+    } else if is_cmd(buf, c, "ECHO") {
+        if argc != 2 { put_arity(mut out, "echo") } else { put_bulk(mut out, view(buf, args[1])) }
+    } else if is_cmd(buf, c, "DBSIZE") {
+        put_int(mut out, data.len().to_i64())
+    } else if is_cmd(buf, c, "FLUSHALL") || is_cmd(buf, c, "FLUSHDB") {
+        data.clear()
+        put_ok(mut out)
+    } else if is_cmd(buf, c, "SELECT") || is_cmd(buf, c, "CLIENT") {
+        put_ok(mut out)
+    } else if is_cmd(buf, c, "CONFIG") {
+        // redis-benchmark asks for `save` and `appendonly`; answer with empty values.
+        if argc >= 3 {
+            put_array_len(mut out, 2)
+            put_bulk(mut out, view(buf, args[2]))
+            put_bulk_str(mut out, "")
+        } else {
+            put_array_len(mut out, 0)
+        }
+    } else if is_cmd(buf, c, "COMMAND") {
+        put_array_len(mut out, 0)
+    } else if is_cmd(buf, c, "HELLO") {
+        put_err(mut out, "NOPROTO this server speaks RESP2 only")
+    } else if is_cmd(buf, c, "INFO") {
+        put_bulk_str(mut out, "# Server\r\nredis_version:7.0.0\r\nserver_name:blood-kv\r\n")
+    } else if is_cmd(buf, c, "QUIT") {
+        put_ok(mut out)
+        return false
+    } else {
+        out.push_str("-ERR unknown command '")
+        let name = view(buf, c)
+        let shown = if name.len() > 64 { 64 } else { name.len() }
+        for i in 0..shown {
+            let b = name[i]
+            out.push_byte(if b < ' ' || b > '~' { '?' } else { b })
+        }
+        out.push_str("'\r\n")
+    }
+    true
+}
+
+/// GET; for MGET (`soft`), a key holding a list answers nil instead of an error.
+pub fn cmd_get(mut data: Map<str, Entry>, buf: [u8], k: std.bytes.Span, mut out: std.bytes.Bytes, now_ms: u64, soft: bool) {
+    let .Some(key) = key_of(buf, k) else {
+        put_nil(mut out)
+        return
+    }
+    if !is_live(mut data, key, now_ms) {
+        put_nil(mut out)
+        return
+    }
+    match data.get_view_str(key) {
+        .Some(e) => match e.val {
+            .Text(b) => put_bulk(mut out, b),
+            .List(_) => if soft { put_nil(mut out) } else { put_wrongtype(mut out) },
+        },
+        .None => put_nil(mut out),
+    }
+}
+
+/// SET key value [EX s | PX ms] [NX | XX]
+pub fn cmd_set(mut data: Map<str, Entry>, args: Vec<std.bytes.Span>, buf: [u8], mut out: std.bytes.Bytes, now_ms: u64) {
+    let argc = args.len()
+    if argc < 3 {
+        put_arity(mut out, "set")
+        return
+    }
+    let .Some(key) = key_of(buf, args[1]) else {
+        put_err(mut out, "ERR key must be UTF-8")
+        return
+    }
+    let deadline: u64 = 0
+    let nx = false
+    let xx = false
+    let ok = true
+    let i: u64 = 3
+    while i < argc && ok {
+        let a = args[i]
+        if is_cmd(buf, a, "NX") {
+            nx = true
+            i += 1
+        } else if is_cmd(buf, a, "XX") {
+            xx = true
+            i += 1
+        } else if (is_cmd(buf, a, "EX") || is_cmd(buf, a, "PX")) && i + 1 < argc {
+            match int_arg(buf, args[i + 1]) {
+                .Some(v) => {
+                    if v <= 0 {
+                        ok = false
+                    } else {
+                        let ms = if is_cmd(buf, a, "EX") { v.to_u64() * 1000 } else { v.to_u64() }
+                        deadline = now_ms + ms
+                    }
+                },
+                .None => ok = false,
+            }
+            i += 2
+        } else {
+            ok = false
+        }
+    }
+    if !ok {
+        put_err(mut out, "ERR syntax error")
+        return
+    }
+    if nx || xx {
+        let exists = is_live(mut data, key, now_ms)
+        if (nx && exists) || (xx && !exists) {
+            put_nil(mut out)
+            return
+        }
+    }
+    data.insert(move key, Entry { val: .Text(owned(buf, args[2])), deadline: deadline })
+    put_ok(mut out)
+}
+
+pub fn cmd_incr(mut data: Map<str, Entry>, buf: [u8], k: std.bytes.Span, by: i64, mut out: std.bytes.Bytes, now_ms: u64) {
+    let .Some(key) = key_of(buf, k) else {
+        put_err(mut out, "ERR key must be UTF-8")
+        return
+    }
+    let _ = is_live(mut data, key, now_ms)
+    // 0: absent, 1: an integer, 2: not an integer, 3: a list.
+    let found: (u8, i64, u64) = match data.get_view_str(key) {
+        .Some(e) => match e.val {
+            .Text(b) => match parse_int(b, 0, b.len()) {
+                .Some(n) => (1, n, e.deadline),
+                .None => (2, 0, 0),
+            },
+            .List(_) => (3, 0, 0),
+        },
+        .None => (0, 0, 0),
+    }
+    let (kind, n, deadline) = found
+    if kind == 2 {
+        put_not_int(mut out)
+        return
+    }
+    if kind == 3 {
+        put_wrongtype(mut out)
+        return
+    }
+    let next = n + by
+    data.insert(move key, Entry { val: .Text(digits(next)), deadline: deadline })
+    put_int(mut out, next)
+}
+
+pub fn cmd_push(mut data: Map<str, Entry>, args: Vec<std.bytes.Span>, buf: [u8], front: bool, mut out: std.bytes.Bytes, now_ms: u64) {
+    let .Some(key) = key_of(buf, args[1]) else {
+        put_err(mut out, "ERR key must be UTF-8")
+        return
+    }
+    let _ = is_live(mut data, key, now_ms)
+    let held = data.remove(key)
+    let list: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    let deadline: u64 = 0
+    match held {
+        .Some(e) => match e.val {
+            .List(l) => {
+                list = l
+                deadline = e.deadline
+            },
+            .Text(b) => {
+                data.insert(move key, Entry { val: .Text(b), deadline: e.deadline })
+                put_wrongtype(mut out)
+                return
+            },
+        },
+        .None => {},
+    }
+    for i in 2..args.len() {
+        let item = owned(buf, args[i])
+        if front { list.push_front(move item) } else { list.push_back(move item) }
+    }
+    let n = list.len()
+    data.insert(move key, Entry { val: .List(list), deadline: deadline })
+    put_int(mut out, n.to_i64())
+}
+
+pub fn cmd_pop(mut data: Map<str, Entry>, buf: [u8], k: std.bytes.Span, front: bool, mut out: std.bytes.Bytes, now_ms: u64) {
+    let .Some(key) = key_of(buf, k) else {
+        put_nil(mut out)
+        return
+    }
+    let _ = is_live(mut data, key, now_ms)
+    let held = data.remove(key)
+    match held {
+        .None => put_nil(mut out),
+        .Some(e) => match e.val {
+            .Text(b) => {
+                data.insert(move key, Entry { val: .Text(b), deadline: e.deadline })
+                put_wrongtype(mut out)
+            },
+            .List(l0) => {
+                let l = l0
+                let got = if front { l.pop_front() } else { l.pop_back() }
+                match got {
+                    .Some(item) => put_bulk(mut out, item),
+                    .None => put_nil(mut out),
+                }
+                if l.len() > 0 {
+                    data.insert(move key, Entry { val: .List(l), deadline: e.deadline })
+                }
+            },
+        },
+    }
+}
+
+pub fn cmd_llen(mut data: Map<str, Entry>, buf: [u8], k: std.bytes.Span, mut out: std.bytes.Bytes, now_ms: u64) {
+    let .Some(key) = key_of(buf, k) else {
+        put_int(mut out, 0)
+        return
+    }
+    let _ = is_live(mut data, key, now_ms)
+    match data.get_view_str(key) {
+        .Some(e) => match e.val {
+            .List(l) => put_int(mut out, l.len().to_i64()),
+            .Text(_) => put_wrongtype(mut out),
+        },
+        .None => put_int(mut out, 0),
+    }
+}
+
+pub fn cmd_lrange(mut data: Map<str, Entry>, args: Vec<std.bytes.Span>, buf: [u8], mut out: std.bytes.Bytes, now_ms: u64) {
+    let .Some(start) = int_arg(buf, args[2]) else {
+        put_not_int(mut out)
+        return
+    }
+    let .Some(stop) = int_arg(buf, args[3]) else {
+        put_not_int(mut out)
+        return
+    }
+    let .Some(key) = key_of(buf, args[1]) else {
+        put_array_len(mut out, 0)
+        return
+    }
+    let _ = is_live(mut data, key, now_ms)
+    match data.get_view_str(key) {
+        .None => put_array_len(mut out, 0),
+        .Some(e) => match e.val {
+            .Text(_) => put_wrongtype(mut out),
+            .List(l) => {
+                let len = l.len().to_i64()
+                let a = if start < 0 { len + start } else { start }
+                let b = if stop < 0 { len + stop } else { stop }
+                let from = if a < 0 { 0 } else { a }
+                let to = if b >= len { len - 1 } else { b }
+                if from > to || from >= len {
+                    put_array_len(mut out, 0)
+                } else {
+                    put_array_len(mut out, (to - from + 1).to_u64())
+                    for i in from.to_u64()..to.to_u64() + 1 {
+                        match l.get(i) {
+                            .Some(item) => put_bulk(mut out, item.view_of()),
+                            .None => put_nil(mut out),
+                        }
+                    }
+                }
+            },
+        },
+    }
+}
+
+pub fn cmd_expire(mut data: Map<str, Entry>, buf: [u8], k: std.bytes.Span, ms: i64, mut out: std.bytes.Bytes, now_ms: u64) {
+    let .Some(key) = key_of(buf, k) else {
+        put_int(mut out, 0)
+        return
+    }
+    if !is_live(mut data, key, now_ms) {
+        put_int(mut out, 0)
+        return
+    }
+    let .Some(e) = data.remove(key) else {
+        put_int(mut out, 0)
+        return
+    }
+    if ms > 0 {
+        data.insert(move key, Entry { val: e.val, deadline: now_ms + ms.to_u64() })
+    }
+    put_int(mut out, 1)
+}
+
+pub fn cmd_ttl(mut data: Map<str, Entry>, buf: [u8], k: std.bytes.Span, secs: bool, mut out: std.bytes.Bytes, now_ms: u64) {
+    let .Some(key) = key_of(buf, k) else {
+        put_int(mut out, -2)
+        return
+    }
+    if !is_live(mut data, key, now_ms) {
+        put_int(mut out, -2)
+        return
+    }
+    match data.get_view_str(key) {
+        .None => put_int(mut out, -2),
+        .Some(e) => {
+            if e.deadline == 0 {
+                put_int(mut out, -1)
+            } else {
+                let left = (e.deadline - now_ms).to_i64()
+                put_int(mut out, if secs { (left + 500) / 1000 } else { left })
+            }
+        },
+    }
+}
+
+pub fn cmd_persist(mut data: Map<str, Entry>, buf: [u8], k: std.bytes.Span, mut out: std.bytes.Bytes, now_ms: u64) {
+    let .Some(key) = key_of(buf, k) else {
+        put_int(mut out, 0)
+        return
+    }
+    if !is_live(mut data, key, now_ms) {
+        put_int(mut out, 0)
+        return
+    }
+    let .Some(e) = data.remove(key) else {
+        put_int(mut out, 0)
+        return
+    }
+    let had = e.deadline != 0
+    data.insert(move key, Entry { val: e.val, deadline: 0 })
+    put_int(mut out, if had { 1 } else { 0 })
+}
+
+pub fn cmd_append(mut data: Map<str, Entry>, buf: [u8], k: std.bytes.Span, v: std.bytes.Span, mut out: std.bytes.Bytes, now_ms: u64) {
+    let .Some(key) = key_of(buf, k) else {
+        put_err(mut out, "ERR key must be UTF-8")
+        return
+    }
+    let _ = is_live(mut data, key, now_ms)
+    let held = data.remove(key)
+    let bytes: Vec<u8> = Vec.new()
+    let deadline: u64 = 0
+    match held {
+        .None => {},
+        .Some(e) => match e.val {
+            .Text(b) => {
+                bytes = b
+                deadline = e.deadline
+            },
+            .List(l) => {
+                data.insert(move key, Entry { val: .List(l), deadline: e.deadline })
+                put_wrongtype(mut out)
+                return
+            },
+        },
+    }
+    let add = view(buf, v)
+    for i in 0..add.len() {
+        bytes.push(add[i])
+    }
+    let n = bytes.len()
+    data.insert(move key, Entry { val: .Text(bytes), deadline: deadline })
+    put_int(mut out, n.to_i64())
+}
+
+pub fn cmd_strlen(mut data: Map<str, Entry>, buf: [u8], k: std.bytes.Span, mut out: std.bytes.Bytes, now_ms: u64) {
+    let .Some(key) = key_of(buf, k) else {
+        put_int(mut out, 0)
+        return
+    }
+    let _ = is_live(mut data, key, now_ms)
+    match data.get_view_str(key) {
+        .Some(e) => match e.val {
+            .Text(b) => put_int(mut out, b.len().to_i64()),
+            .List(_) => put_wrongtype(mut out),
+        },
+        .None => put_int(mut out, 0),
+    }
+}
+
+/// Answers every whole command in `c.inbox`, appending replies to `c.outbox`, and keeps the
+/// partial one. Marks the client `closing` on QUIT or a protocol error.
+pub fn take(mut data: Map<str, Entry>, mut args: Vec<std.bytes.Span>, mut c: Conn, now_ms: u64) {
+    let rest = loop (at: u64 = 0) {
+        if c.closing {
+            break c.inbox.len()
+        }
+        match parse(c.inbox.view_of(), at, mut args) {
+            .Need => break at,
+            .Bad(msg) => {
+                c.outbox.push_str("-ERR ")
+                c.outbox.push_str(msg)
+                c.outbox.push_str("\r\n")
+                c.closing = true
+                break c.inbox.len()
+            },
+            .Got(next) => {
+                let go_on = exec(mut data, args, c.inbox.view_of(), mut c.outbox, now_ms)
+                if !go_on {
+                    c.closing = true
+                }
+                continue(next)
+            },
+        }
+    }
+    c.inbox.consume(rest)
+}
+
+// The event loop
+
+pub fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+pub fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+pub fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 65536)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+pub fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+/// Writes `c.outbox` until it is empty or the socket is full. Returns whether the client stays.
+pub fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Conn, was_writable: bool) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: Step = loop (at: u64 = 0) {
+        if at == c.outbox.len() {
+            break .Moved(at)
+        }
+        match write_some(fd, c.outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            c.outbox.consume(n)
+            if c.outbox.len() == 0 && c.closing {
+                return false
+            }
+            if c.outbox.len() > MAX_OUTBOX {
+                return false
+            }
+            let want_write = c.outbox.len() > 0
+            if want_write == was_writable {
+                return true
+            }
+            let interest = if want_write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+            watch(mut poll, fd, interest)
+        },
+        _ => false,
+    }
+}
+
+pub fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+                    s.conns.insert(fd, Conn.new())
+                } else {
+                    close_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+pub fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, writable: bool, dead: bool, now_ms: u64) needs { std.sys.Poll, std.sys.Net } {
+    let held = s.conns.remove(fd)
+    let .Some(c) = held else { return }
+    let open = if writable {
+        flush(mut poll, fd, mut c, true)
+    } else {
+        match read_some(fd, mut c.inbox) {
+            .Moved(_) => {
+                take(mut s.data, mut s.args, mut c, now_ms)
+                if c.inbox.len() > MAX_INBOX {
+                    false
+                } else {
+                    flush(mut poll, fd, mut c, false)
+                }
+            },
+            .Blocked => !dead,
+            _ => false,
+        }
+    }
+    if open {
+        s.conns.insert(fd, move c)
+    } else {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+    }
+}
+
+pub fn run(listener: i32, mut poll: std.sys.Poller) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let s = Server { data: Map.with_capacity(1024), conns: Map.new(), args: Vec.with_capacity(16) }
+    let watched = watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable))
+    if !watched {
+        return std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .None)?
+            let now_ms = std.sys.Clock.now() / 1000000
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER {
+                    accept_all(mut s, mut poll, listener)
+                } else {
+                    on_client(mut s, mut poll, (ev.token.raw - 1).to_i32(), ev.writable, ev.hangup || ev.error, now_ms)
+                }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        match failed {
+            .Some(value) => break value,
+            .None => continue,
+        }
+    }
+}
+
+pub fn serve(host: u32, port: u16) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(host), port), std.sys.ListenOptions {})?
+    let blocked: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let raw = std.os.into_raw(move listener)
+    if blocked is .Some(value) {
+        close_fd(raw)
+        fail value
+    }
+    let poll: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    match poll {
+        .None => {
+            close_fd(raw)
+            fail std.sys.io(std.sys.IoKind.Invalid, "poll")
+        },
+        .Some(queue) => {
+            let q = queue
+            let stopped = run(raw, mut q)
+            std.sys.Poll.close(mut q) ?? ()
+            close_fd(raw)
+            fail stopped
+        },
+    }
+}
+
+pub fn port() -> u64 needs { std.sys.Env } {
+    let text = std.sys.Env.var("PORT") ?? "6390"
+    let n = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+    if n > 65535 { 0 } else { n }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let p = port()
+    if p == 0 {
+        std.sys.Stdio.eprintln("blood-kv: PORT must be 1 to 65535")
+        return 1
+    }
+    std.sys.Stdio.eprintln("blood-kv: listening on 127.0.0.1:${p}")
+    try {
+        serve(LOOPBACK, p.to_u16())?
+    } catch {
+        _ => (),
+    }
+    std.sys.Stdio.eprintln("blood-kv: stopped")
+    1
+}
+
+// Tests
+
+pub fn run_cmd(mut data: Map<str, Entry>, wire: str, now_ms: u64) -> str {
+    let inbox = std.bytes.Bytes.new()
+    inbox.push_str(wire)
+    let c = Conn { inbox: inbox, outbox: std.bytes.Bytes.new(), closing: false }
+    let args = Vec.new()
+    take(mut data, mut args, mut c, now_ms)
+    c.outbox.to_str() ?? "<bad utf8>"
+}
+
+test "parses a RESP array and answers SET and GET" {
+    let data = Map.new()
+    assert run_cmd(mut data, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$2\r\nhi\r\n", 1) == "+OK\r\n"
+    assert run_cmd(mut data, "*2\r\n$3\r\nget\r\n$1\r\nk\r\n", 1) == "$2\r\nhi\r\n"
+    assert run_cmd(mut data, "*2\r\n$3\r\nGET\r\n$4\r\nnope\r\n", 1) == "$-1\r\n"
+}
+
+test "keeps a partial command until the rest arrives" {
+    let data = Map.new()
+    let inbox = std.bytes.Bytes.new()
+    inbox.push_str("*2\r\n$4\r\nPING\r\n$5\r\nhel")
+    let c = Conn { inbox: inbox, outbox: std.bytes.Bytes.new(), closing: false }
+    let args = Vec.new()
+    take(mut data, mut args, mut c, 1)
+    assert c.outbox.len() == 0
+    assert c.inbox.len() == 21
+    c.inbox.push_str("lo\r\n")
+    take(mut data, mut args, mut c, 1)
+    assert (c.outbox.to_str() ?? "") == "$5\r\nhello\r\n"
+    assert c.inbox.len() == 0
+}
+
+test "answers pipelined and inline commands in order" {
+    let data = Map.new()
+    let got = run_cmd(mut data, "PING\r\nSET a 5\r\nINCR a\r\n*2\r\n$4\r\nINCR\r\n$1\r\na\r\n", 1)
+    assert got == "+PONG\r\n+OK\r\n:6\r\n:7\r\n"
+}
+
+test "lists push pop and range like Redis" {
+    let data = Map.new()
+    assert run_cmd(mut data, "RPUSH l a b c\r\n", 1) == ":3\r\n"
+    assert run_cmd(mut data, "LPUSH l z\r\n", 1) == ":4\r\n"
+    assert run_cmd(mut data, "LRANGE l 1 -2\r\n", 1) == "*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+    assert run_cmd(mut data, "LRANGE l 9 20\r\n", 1) == "*0\r\n"
+    assert run_cmd(mut data, "RPOP l\r\n", 1) == "$1\r\nc\r\n"
+    assert run_cmd(mut data, "GET l\r\n", 1) == "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+}
+
+test "keys expire when their deadline passes" {
+    let data = Map.new()
+    assert run_cmd(mut data, "SET k v PX 100\r\n", 1000) == "+OK\r\n"
+    assert run_cmd(mut data, "PTTL k\r\n", 1040) == ":60\r\n"
+    assert run_cmd(mut data, "GET k\r\n", 1099) == "$1\r\nv\r\n"
+    assert run_cmd(mut data, "GET k\r\n", 1100) == "$-1\r\n"
+    assert run_cmd(mut data, "EXISTS k\r\n", 1100) == ":0\r\n"
+}
+
+test "bad input gets an error and closes the client" {
+    let data = Map.new()
+    let inbox = std.bytes.Bytes.new()
+    inbox.push_str("*1\r\n$-5\r\nPING\r\n")
+    let c = Conn { inbox: inbox, outbox: std.bytes.Bytes.new(), closing: false }
+    let args = Vec.new()
+    take(mut data, mut args, mut c, 1)
+    assert c.closing
+    assert (c.outbox.to_str() ?? "") == "-ERR Protocol error: invalid bulk length\r\n"
+}
+
+test "integers overflow into an error, not a wrap" {
+    let data = Map.new()
+    assert run_cmd(mut data, "SET n 99999999999999999999\r\n", 1) == "+OK\r\n"
+    assert run_cmd(mut data, "INCR n\r\n", 1) == "-ERR value is not an integer or out of range\r\n"
+}

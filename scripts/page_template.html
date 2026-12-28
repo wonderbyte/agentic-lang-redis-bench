@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Blood vs Redis</title>
+<meta name="claude:search" content="A build-in-public benchmark report: a small Redis-compatible key-value server written in the new Blood language, measured against Redis, Valkey and the same server in Rust with redis-benchmark. Switch between load shapes and metrics to compare throughput, p99 latency and CPU per request, then read the method, caveats and memory use. Engineering datasheet look, cobalt, crimson and white.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=Inter:wght@400;500;600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0a0d18);--ink:light-dark(#0c0d10,#eef0f6);--mute:light-dark(#4a4f5c,#a3a9b8);--pale:light-dark(#eef2ff,#141a2e);--line:light-dark(#c9cfdd,#2c3450);--grey:light-dark(#9097a6,#5d6478);--co:#1240e0;--cot:light-dark(#1240e0,#7d9bff);--bl:#d4143a;--blt:light-dark(#b30f30,#ff6b85);--rd:light-dark(#0c0d10,#eef0f6);--vk:light-dark(#8a909e,#7a8296);--rs:light-dark(#b85c00,#f0a050)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,64px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.band>*{max-width:1240px;margin-inline:auto}
+pre,.scroll{overflow-x:auto}.scroll a{flex:none}code{overflow-wrap:anywhere;font-family:ui-monospace,Menlo,monospace;font-size:14px}html{scroll-padding-top:72px}
+h1,h2,h3{font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;letter-spacing:-.015em}
+h1{font-size:clamp(32px,5vw,52px);line-height:1.05;margin:0 auto 16px}
+h2{font-size:clamp(24px,3.2vw,34px);line-height:1.1;margin:0 auto 12px}
+h3{font-size:19px;line-height:1.3;margin:0 0 6px}
+p{margin:0 0 12px}.lede{max-width:68ch;font-size:17px}.note{color:var(--mute);font-size:14px;max-width:80ch}
+.strip{background:var(--co);color:#fff;padding:12px max(5vw,16px);font:600 15px "Space Grotesk",sans-serif}
+.strip>div{max-width:1240px;margin:auto;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+nav{display:flex;gap:4px;border-bottom:1px solid var(--line);padding:0 max(5vw,16px)}nav a{color:var(--ink);text-decoration:none;padding:12px;min-height:44px;font-size:15px}
+@media(min-width:900px){nav{position:sticky;top:0;background:var(--bg);z-index:2}}
+.kpi{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-top:24px}
+.kpi div{border-top:3px solid var(--ink);padding-top:10px}.kpi .b{border-color:var(--bl)}.kpi .r{border-color:var(--co)}
+.big{font:600 clamp(26px,3.6vw,40px)/1.05 "Space Grotesk",sans-serif}.kpi p{color:var(--mute);font-size:15px;margin:4px 0 0}
+@media(max-width:700px){.kpi{grid-template-columns:minmax(0,1fr)}}
+.panel{background:var(--pale);padding:clamp(14px,2.4vw,24px);margin-top:28px}
+.ctl{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 6px}
+button{font:inherit;font-size:15px;min-height:44px;padding:8px 14px;border:1.5px solid var(--ink);background:var(--bg);color:var(--ink);cursor:pointer}
+button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+button:focus-visible,a:focus-visible{outline:3px solid var(--bl);outline-offset:2px}
+.keys{display:flex;gap:16px;flex-wrap:wrap;margin:12px 0 4px;font-size:14px}.keys span{display:flex;align-items:center;gap:6px}.keys i{width:14px;height:14px;display:inline-block}
+.grp{display:grid;grid-template-columns:minmax(0,8em) minmax(0,1fr);gap:2px 14px;padding:10px 0;border-top:1px solid var(--line)}
+.grp b{font:600 16px "Space Grotesk",sans-serif;grid-row:span 5;align-self:center}
+.bt{display:flex;align-items:center;gap:8px;height:20px}.bt span{flex:none;font-size:13px;font-variant-numeric:tabular-nums;color:var(--mute)}
+.bar{height:16px;transition:width .5s}
+.s-redis{background:var(--rd)}.s-valkey{background:var(--vk)}.s-blood-kv{background:var(--bl)}.s-rattle-kv{background:var(--co)}.s-rust-kv{background:var(--rs)}
+@media(prefers-reduced-motion:reduce){.bar{transition:none}}
+@media(max-width:600px){.grp{grid-template-columns:minmax(0,1fr)}.grp b{grid-row:auto}}
+.g2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}@media(max-width:760px){.g2{grid-template-columns:minmax(0,1fr)}}
+.card{background:var(--pale);padding:20px;border-top:4px solid var(--ink)}.card.blood{border-color:var(--bl)}.card.rattle{border-color:var(--co)}
+.card ul{padding-left:1.1em;margin:8px 0 12px}.card li{margin-bottom:6px}
+pre{background:var(--bg);padding:12px;margin:10px 0 0;border:1px solid var(--line)}
+.steps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:18px 0}
+.steps div{border-top:3px solid var(--bl);padding-top:8px}.steps b{display:block;font:600 16px "Space Grotesk",sans-serif}
+@media(max-width:860px){.steps{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:480px){.steps{grid-template-columns:minmax(0,1fr)}}
+table{width:100%;border-collapse:collapse;font-size:15px}th,td{text-align:end;vertical-align:top;padding:8px 10px 8px 0;border-top:1px solid var(--line);font-variant-numeric:tabular-nums}
+th{font-weight:600;font-family:"Space Grotesk",sans-serif}th:first-child,td:first-child{text-align:start;font-weight:600}
+th.b{color:var(--blt)}th.r{color:var(--cot)}td.win{color:var(--blt);font-weight:600}
+.take{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px}@media(max-width:860px){.take{grid-template-columns:minmax(0,1fr)}}
+.take div{border-top:3px solid var(--ink);padding-top:10px}
+ul.src{padding-left:1.1em;max-width:80ch}ul.src li{margin-bottom:6px}a{color:inherit}
+.dark{background:#0c0d10;color:#eef0f6;--ink:#eef0f6;--mute:#a3a9b8;--line:#2c3450;--pale:#161a26;--bg:#0c0d10}
+.mem .row{display:grid;grid-template-columns:minmax(0,8em) minmax(0,1fr);gap:14px;align-items:center;padding:7px 0;border-top:1px solid var(--line)}
+@media(max-width:600px){table{font-size:13px}.scroll .name{position:sticky;inset-inline-start:0;width:36vw;background:var(--bg)}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal}.stack td:empty{display:none}}
+</style><script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script></head><body>
+<div class="strip"><div><span>Building in public · Mahi Shetty</span><span>28 December 2026</span></div></div>
+<header class="band">
+<h1>__HEADLINE__</h1>
+<p class="lede">__LEDE__</p>
+<div class="kpi" id="kpi"></div>
+<div class="panel" id="chart">
+<h2>Requests per second, by command</h2>
+<div class="ctl" id="shape" role="group" aria-label="Load shape"></div>
+<div class="ctl" id="metric" role="group" aria-label="Metric"></div>
+<p class="note" id="explain"></p>
+<div class="keys" id="keys"></div>
+<div id="bars"></div>
+<p class="note">Median of __ROUNDS__ rounds after a warm-up, on one cloud VM with 4 vCPUs, all over loopback. Rounds varied by up to 40% on this shared machine, so treat a gap under about 20% as a tie. This run fell in a slow hour, about 30% below an earlier one, so compare servers within it. Method and caveats below.</p>
+</div>
+</header>
+<nav class="scroll" aria-label="Sections"><a href="#built">What I built</a><a href="#results">All results</a><a href="#why">Why the gaps</a><a href="#rattle">Getting Rattle</a><a href="#method">Method</a><a href="#src">Sources</a></nav>
+
+<section class="band" id="built">
+<h2>A small Redis, written the way Redis is written</h2>
+<p class="lede">To keep the test about the language and not the design, all three servers copy Redis’s own architecture. One thread, every socket non-blocking, and one epoll queue for all of them. Each client gets a buffer in and a buffer out, and every key lives in one hash map.</p>
+<div class="steps">
+<div><b>Wait</b>One epoll call returns every socket that is ready.</div>
+<div><b>Read</b>Bytes go into the client’s inbox. Half a command stays until the rest arrives.</div>
+<div><b>Answer</b>Each whole command runs against the map and its reply goes into the outbox.</div>
+<div><b>Write</b>The outbox is flushed. If the socket is full, wait for it to drain.</div>
+</div>
+<div class="g2">
+<div class="card blood"><h3>blood-kv, in Blood 0.0.25</h3>
+<ul>
+<li><strong>About 1,000 lines</strong>, plus 7 unit tests. The event loop is adapted from an example in Blood’s own repo; the parser, store and commands are new.</li>
+<li><strong>Effects are in the signature.</strong> Socket code says <code>needs { std.sys.Poll, std.sys.Net }</code>, and the command code needs nothing, so it is tested with no network at all.</li>
+<li><strong>Two compile errors on the first try.</strong> One was a type mix-up. The other was a real bug: a <code>match</code> binding that would have popped from a copy of the list, not the stored list.</li>
+<li><strong>Builds in about 2.5 seconds</strong> to a 470 KB binary that idles at 2.2 MB of memory.</li>
+</ul>
+<pre><code>__BLOOD_CODE__</code></pre>
+<p class="note">GET in blood-kv. <code>get_view_str</code> borrows the stored value, so the reply is written without copying it. <code>key_of</code> still copies the key, which costs time on every lookup.</p>
+</div>
+<div class="card rattle"><h3>rattle-kv and rust-kv</h3>
+<ul>
+<li><strong>rust-kv is the baseline:</strong> about 700 lines of Rust on <code>mio</code>, the event library under Tokio, with the same commands, limits and design.</li>
+<li><strong>rattle-kv is that same Rust, compiled by Rattle.</strong> Rattle reads ordinary Rust as a dialect, so the protocol and store code is unchanged. Only the event loop is new, calling Linux’s epoll directly, since mio isn’t available.</li>
+<li><strong>Built without proofs.</strong> Rattle’s point is proving programs correct, but I built this one with <code>--unproved -O3</code>, so this tests its optimizing backend, not its proofs.</li>
+<li><strong>Standard library defaults in both.</strong> A seeded SipHash <code>HashMap</code> and <code>VecDeque</code> for lists, with no tuning beyond removing allocations on the hot path.</li>
+</ul>
+<h3 style="margin-top:18px">Does it really speak Redis?</h3>
+<p>A script sends 60 commands, error cases included, to each server and to real Redis 7.0.15, and compares every reply. It also checks that keys expire, that several inline commands in one packet are answered in order, and that a 1 MB value round-trips. All three servers match Redis on all of them, error wording aside.</p>
+<p class="note">Supported: PING ECHO GET SET (EX PX NX XX) DEL EXISTS INCR DECR INCRBY DECRBY APPEND STRLEN MSET MGET EXPIRE PEXPIRE TTL PTTL PERSIST LPUSH RPUSH LPOP RPOP LLEN LRANGE DBSIZE FLUSHALL. Missing: persistence, auth, hashes, sets, sorted sets, active expiry.</p>
+</div>
+</div>
+</section>
+
+<section class="band" id="results" style="background:var(--pale)">
+<h2>All results</h2>
+<p class="lede">Each cell is the median over __ROUNDS__ rounds. Red marks the fastest server in a row. CPU is the server’s own CPU time for each request, read from the kernel.</p>
+<div id="tables"></div>
+<h3 style="margin-top:28px">Memory with about 950,000 keys of 100-byte values</h3>
+<div class="mem" id="mem"></div>
+<p class="note">Each server got the same 3 million random SETs over a 1 million key space, then its resident memory was read. Bytes per key is the growth over the idle server.</p>
+</section>
+
+<section class="band" id="why">
+<h2>Why the gaps are where they are</h2>
+<div class="take" id="takes">__TAKES__</div>
+</section>
+
+<section class="band dark" id="rattle">
+<h2>How Rattle got into the test</h2>
+<p class="lede">Anthropic ships Rattle as source only, and building its compiler takes 4 to 6 hours on 12 cores with 32 GB of memory. My machine has 4 cores and 16 GB, so I used an unofficial prebuilt compiler instead.</p>
+<div class="take">
+<div><h3>Checked, not trusted</h3><p>Two unofficial downloads from different people ship byte-identical compilers, and a third project pins the same SHA-256. All say they built Anthropic’s commit 3237c1496. Rattle’s build is designed to be reproducible, so matching hashes are a good sign. I still couldn’t compare against a build of my own.</p></div>
+<div><h3>No Bazel needed</h3><p>Rattle normally builds through Bazel, whose package registry my network blocks. The compiler can also take the standard library straight from source, and a whole build took about a second.</p></div>
+<div><h3>Unproved, so no theorem</h3><p>With <code>--unproved</code>, Rattle makes no guarantee about the binary. A proved build needs the library’s proofs checked first, which is the slow part. That is the next experiment.</p></div>
+</div>
+</section>
+
+<section class="band" id="method">
+<h2>Method and caveats</h2>
+<div class="g2">
+<div>
+<h3>How it was measured</h3>
+<ul>
+<li>One cloud VM: 4 vCPU Intel Xeon at 2.3 GHz, 16 GB, Ubuntu 24.04, Linux 6.18.</li>
+<li>Server pinned to CPU 0. <code>redis-benchmark</code> pinned to CPUs 1 and 2, with 2 threads and 50 connections over 100,000 random keys.</li>
+<li>Three load shapes: one request at a time, 16 requests pipelined, and 1 KB values.</li>
+<li>Every server starts fresh each round, in a rotating order. A short warm-up round is dropped, then __ROUNDS__ measured rounds of about 10 seconds a test.</li>
+<li>Redis 7.0.15 and Valkey 7.2.14 are Ubuntu’s packages, with persistence off.</li>
+</ul>
+</div>
+<div>
+<h3>What this does not show</h3>
+<ul>
+<li><strong>Loopback only.</strong> Client and server share one machine and its caches, and the network costs nothing.</li>
+<li><strong>Redis does much more.</strong> Stats, eviction clocks, active expiry, compact list encodings, replication hooks. My servers skip all of that, which flatters them.</li>
+<li><strong>One tool, one traffic shape.</strong> memtier_benchmark wasn’t available here, and no real workload was replayed.</li>
+<li><strong>Blood’s hash map is unseeded.</strong> Its docs say it isn’t safe against hash-flooding attacks. Redis and Rust use seeded hashes, which cost a little time.</li>
+<li><strong>A noisy machine.</strong> On this shared VM the same test varied by up to 40% between rounds, even at 10 seconds a test. Medians are steadier, but a gap under about 20% is a tie.</li>
+<li><strong>Rattle’s compiler is an unofficial build</strong> with a hash that matches other unofficial builds, run without proofs.</li>
+<li><strong>None of these servers is production-ready</strong>, Blood is pre-alpha, and Rattle is a research preview.</li>
+</ul>
+</div>
+</div>
+<p class="note">Code, raw JSON and scripts to rerun everything are in the repo. Two earlier runs without Rattle gave the same order of results.</p>
+</section>
+
+<section class="band" id="src">
+<h2>Sources</h2>
+<ul class="src">
+<li>Blood language and its event-loop example: github.com/anomalyco/blood, release v0.0.25.</li>
+<li>Rattle and its build requirements: github.com/anthropics/rattle, rattle/README.md, commit 3237c1496.</li>
+<li>Rattle compiler used: the unofficial prebuilt from github.com/irhamuba/rattle-prebuilt, SHA-256 f33002fb…47e0, the same file as in github.com/blackomw/rattle-prebuilt.</li>
+<li>Redis benchmark tool: redis-benchmark from Redis 7.0.15. Valkey 7.2.14 from Ubuntu 24.04.</li>
+<li>Inspiration: the WireLab report, which built HTTP servers in Blood and Rattle and tested them against nginx.</li>
+<li>Community gallery of Blood projects: bloody.work, which lists pulse, another Redis stand-in in Blood, with no speed numbers.</li>
+</ul>
+</section>
+
+<script>
+{
+const D=__DATA__;
+const S=[["redis","Redis 7.0"],["valkey","Valkey 7.2"],["blood-kv","Blood"],["rattle-kv","Rattle"],["rust-kv","Rust"]];
+const SH=[["p16","16 pipelined"],["p1","One at a time"],["p1_1k","1 KB values"]];
+const M=[["rps","Throughput"],["p99","p99 latency"],["cpu_us","CPU per request"]];
+const EX={p16:"Each connection sends 16 commands before waiting. This shows how much work a server can do.",p1:"Each connection waits for every reply. This is mostly round-trip time, so servers bunch together.",p1_1k:"One at a time with 1 KB values instead of 3 bytes."};
+const UNIT={rps:v=>Math.round(v).toLocaleString('en')+" req/s",p99:v=>v.toFixed(2)+" ms",cpu_us:v=>v.toFixed(2)+" µs"};
+const NAME={ping_mbulk:"PING",set:"SET",get:"GET",incr:"INCR",lpush:"LPUSH",lpop:"LPOP",lrange_100:"LRANGE 100",mset:"MSET 10 keys"};
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let shape="p16",metric="rps";
+const get=(p,t,s)=>D.summary.find(x=>x.profile===p&&x.test===t&&x.server===s);
+const tests=p=>[...new Set(D.summary.filter(x=>x.profile===p).map(x=>x.test))].sort((a,b)=>Object.keys(NAME).indexOf(a)-Object.keys(NAME).indexOf(b));
+function btns(id,list,cur,set){const el=document.getElementById(id);el.innerHTML=list.map(([k,l])=>`<button data-k="${k}" aria-pressed="${k===cur}">${l}</button>`).join('');el.onclick=e=>{const b=e.target.closest('button');if(!b)return;set(b.dataset.k);draw()}}
+function draw(){
+btns("shape",SH,shape,k=>shape=k);btns("metric",M,metric,k=>metric=k);
+document.getElementById("explain").textContent=EX[shape]+(metric==="rps"?" Longer bars are better.":" Shorter bars are better.");
+document.querySelector("#chart h2").textContent={rps:"Requests per second, by command",p99:"Slowest 1% of replies, by command",cpu_us:"Server CPU time per request, by command"}[metric];
+const ts=tests(shape);
+const max=Math.max(...ts.flatMap(t=>S.map(([s])=>get(shape,t,s)?.[metric]||0)));
+document.getElementById("bars").innerHTML=ts.map(t=>`<div class="grp"><b>${NAME[t]||esc(t)}</b>${S.map(([s,l])=>{const x=get(shape,t,s);if(!x)return"";const v=x[metric];return`<div class="bt" title="${l}"><div class="bar s-${s}" style="width:${(v/max*82).toFixed(1)}%"></div><span>${UNIT[metric](v)}</span></div>`}).join('')}</div>`).join('');
+}
+document.getElementById("keys").innerHTML=S.map(([s,l])=>`<span><i class="s-${s}"></i>${l}</span>`).join('');
+draw();
+document.getElementById("kpi").innerHTML=D.kpi.map(k=>`<div class="${k.c}"><div class="big">${esc(k.big)}</div><p>${esc(k.text)}</p></div>`).join('');
+document.getElementById("tables").innerHTML=SH.map(([p,l])=>{const ts=tests(p);return`<h3 style="margin-top:24px">${l}</h3><div class="scroll"><table><thead><tr><th class="name">Command</th>${S.map(([s,n])=>`<th class="${s==="blood-kv"?"b":s==="rattle-kv"?"r":""}">${n} req/s</th>`).join('')}${S.map(([s,n])=>`<th>${n} p99 ms</th>`).join('')}${S.map(([s,n])=>`<th>${n} CPU µs</th>`).join('')}</tr></thead><tbody>${ts.map(t=>{const xs=S.map(([s])=>get(p,t,s));const best=Math.max(...xs.map(x=>x?.rps||0));return`<tr><td class="name">${NAME[t]||esc(t)}</td>${xs.map(x=>`<td class="${x&&x.rps===best?"win":""}">${x?Math.round(x.rps).toLocaleString('en'):"-"}</td>`).join('')}${xs.map(x=>`<td>${x?x.p99.toFixed(2):"-"}</td>`).join('')}${xs.map(x=>`<td>${x?x.cpu_us.toFixed(2):"-"}</td>`).join('')}</tr>`}).join('')}</tbody></table></div>`}).join('');
+const mm=Math.max(...D.memory.map(m=>m.per));
+document.getElementById("mem").innerHTML=S.map(([s,l])=>{const m=D.memory.find(x=>x.server===s);if(!m)return"";return`<div class="row"><b>${l}</b><div class="bt"><div class="bar s-${s}" style="width:${(m.per/mm*70).toFixed(1)}%"></div><span>${Math.round(m.per)} bytes per key · ${m.loaded.toFixed(0)} MB total</span></div></div>`}).join('');
+}
+</script>
+</body></html>

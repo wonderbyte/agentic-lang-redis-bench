@@ -1,0 +1,32 @@
+[
+ {
+  "server": "redis",
+  "keys": 950148,
+  "rss_idle_kb": 12820,
+  "rss_loaded_kb": 207004
+ },
+ {
+  "server": "valkey",
+  "keys": 950209,
+  "rss_idle_kb": 12820,
+  "rss_loaded_kb": 207032
+ },
+ {
+  "server": "blood-kv",
+  "keys": 950358,
+  "rss_idle_kb": 2284,
+  "rss_loaded_kb": 259348
+ },
+ {
+  "server": "rust-kv",
+  "keys": 950286,
+  "rss_idle_kb": 2312,
+  "rss_loaded_kb": 269500
+ },
+ {
+  "server": "rattle-kv",
+  "keys": 950282,
+  "rss_idle_kb": 320,
+  "rss_loaded_kb": 256828
+ }
+]
