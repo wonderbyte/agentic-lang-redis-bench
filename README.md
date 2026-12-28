@@ -105,4 +105,4 @@ gaps under about 20% as ties. `run1.json` and `run2.json` are earlier runs witho
 
 ## License
 
-MIT.
+Not chosen yet. Add one before this repo goes public. Rattle's sources are Apache 2.0 and Blood's are MIT.
