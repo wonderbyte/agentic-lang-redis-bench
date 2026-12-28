@@ -12,6 +12,7 @@ on a throughput-heavy job.
 ## Results at a glance
 
 GET requests per second, median of 4 rounds. Gaps under about 20% are noise on this machine.
+rattle-kv was built with an unofficial Rattle compiler and no proofs; see [Caveats](#caveats).
 
 | Server | 16 commands per trip | One command at a time | Memory per key |
 |---|---|---|---|
@@ -23,7 +24,7 @@ GET requests per second, median of 4 rounds. Gaps under about 20% are noise on t
 
 - **Pipelined, the new languages lead.** Rattle was 1.51× Redis on GET and 1.57× on SET.
 - **One at a time, it's a tie.** System calls dominate, so the language barely matters.
-- **Big replies and many keys:** LRANGE of 100 items was about 2× Redis in all three small
+- **Big replies and many keys:** LRANGE of 100 items was 1.8× to 2× Redis in all three small
   servers, and MSET of 10 keys was up to 2.36× (Rattle).
 - **Redis packs memory tighter:** about 209 bytes per key against 276 to 288.
 
