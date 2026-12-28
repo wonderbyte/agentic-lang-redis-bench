@@ -19,7 +19,7 @@ import subprocess
 import sys
 import time
 
-BIN = os.environ.get("BENCH_BIN", "/home/claude/bin")
+BIN = os.environ.get("BENCH_BIN", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin"))
 SERVERS = {
     "redis": ["redis-server", "--port", "{port}", "--save", "", "--appendonly", "no", "--daemonize", "no", "--protected-mode", "no"],
     "valkey": ["valkey-server", "--port", "{port}", "--save", "", "--appendonly", "no", "--daemonize", "no", "--protected-mode", "no"],

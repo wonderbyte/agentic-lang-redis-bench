@@ -113,4 +113,6 @@ gaps under about 20% as ties. `run1.json` and `run2.json` are earlier runs witho
 
 ## License
 
-Not chosen yet. Add one before this repo goes public. Rattle's sources are Apache 2.0 and Blood's are MIT.
+MIT, see [`LICENSE`](LICENSE). The event loop in `blood-kv/main.blood` is adapted from
+`skills/blood/examples/kqueue_server.blood` in [anomalyco/blood](https://github.com/anomalyco/blood),
+which is MIT licensed, Copyright (c) 2026 Anomaly. Rattle's sources are Apache 2.0 and Blood's are MIT.

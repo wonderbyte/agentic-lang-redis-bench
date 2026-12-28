@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds the report page from page_template.html and the run summary. Usage: make_page.py OUT.html"""
-import html, json, re, sys
-base = "/mnt/project-files/redis-bench"
+import html, json, os, re, sys
+base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 summary = json.load(open(f"{base}/results/run3-summary.json"))
 mem = json.load(open(f"{base}/results/memory3.json"))
 src = open(f"{base}/blood-kv/main.blood").read()
