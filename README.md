@@ -1,4 +1,4 @@
-# blood-kv: Redis-compatible servers in Blood and Rattle, measured against Redis
+# agentic-lang-redis-bench: Redis-compatible servers in Blood and Rattle, measured against Redis
 
 A build-in-public experiment. I wrote the same small Redis-style key-value server in
 [Blood](https://github.com/anomalyco/blood) (Anomaly's new systems language, pre-alpha) and in
@@ -86,6 +86,7 @@ and commands.
 ## How to run it
 
 ```sh
+git clone https://github.com/wonderbyte/agentic-lang-redis-bench && cd agentic-lang-redis-bench
 # Blood 0.0.25: https://github.com/anomalyco/blood/releases
 cd blood-kv && blood test && blood build -o ../bin/blood-kv
 cd ../rust-kv && cargo build --release && cp target/release/rust-kv ../bin/
