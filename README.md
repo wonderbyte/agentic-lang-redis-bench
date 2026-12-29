@@ -28,7 +28,8 @@ rattle-kv was built with an unofficial Rattle compiler and no proofs; see [Cavea
   servers, and MSET of 10 keys was up to 2.36× (Rattle).
 - **Redis packs memory tighter:** about 209 bytes per key against 276 to 288.
 
-**Why?** Mostly because these servers do less than Redis: plain Rust also beat it by 1.27×.
+**Why?** Mostly because these servers do less than Redis: plain Rust also beat it by 1.27× in this run,
+though not in a later run on another host (see [`docs/PIPELINE-SWEEP.md`](docs/PIPELINE-SWEEP.md)).
 The languages add the rest: no garbage collector or reference counts, Blood's inline small
 strings and per-thread allocator, and Rattle's own x86-64 backend with raw epoll calls. See
 [`docs/WHY-FASTER.md`](docs/WHY-FASTER.md).
@@ -53,6 +54,8 @@ strings and per-thread allocator, and Rattle's own x86-64 backend with raw epoll
 - [`docs/RESULTS.md`](docs/RESULTS.md): the scorecard, CPU time per request and the caveats.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): the four steps every server runs, why
   pipelining changes the winner, and what differs inside each server.
+- [`docs/PIPELINE-SWEEP.md`](docs/PIPELINE-SWEEP.md): GET and SET at 1, 2, 4, 8 and 16 commands
+  per trip, to see where the gap starts.
 - [`docs/WHY-FASTER.md`](docs/WHY-FASTER.md): how much of the lead is the servers doing less than
   Redis, and what Blood and Rattle themselves contribute.
 

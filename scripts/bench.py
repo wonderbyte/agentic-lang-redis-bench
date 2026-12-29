@@ -19,7 +19,7 @@ import subprocess
 import sys
 import time
 
-BIN = os.environ.get("BENCH_BIN", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin"))
+BIN = os.environ.get("BENCH_BIN", "/home/claude/bin")
 SERVERS = {
     "redis": ["redis-server", "--port", "{port}", "--save", "", "--appendonly", "no", "--daemonize", "no", "--protected-mode", "no"],
     "valkey": ["valkey-server", "--port", "{port}", "--save", "", "--appendonly", "no", "--daemonize", "no", "--protected-mode", "no"],
@@ -91,6 +91,10 @@ def run(args):
         ("p16", 16, 500_000 if args.quick else 15_000_000, 50, 2, 3),
         ("p1_1k", 1, 200_000 if args.quick else 1_500_000, 50, 2, 1024),
     ]
+    if getattr(args, "sweep", False):
+        # Pipeline-depth sweep: GET and SET only, ~10 s per test.
+        sizes = {1: 1_500_000, 2: 2_500_000, 4: 4_000_000, 8: 7_000_000, 16: 12_000_000}
+        profiles = [(f"p{d}", d, (n // 10 if args.quick else n), 50, 2, 3) for d, n in sizes.items()]
     results = []
     names = list(SERVERS)
     port = 7000
@@ -103,7 +107,7 @@ def run(args):
             # taskset execs the server, so the pid is the server's.
             try:
                 for prof, pipe, n, conns, threads, size in profiles:
-                    tests = TESTS if size == 3 else ["set", "get"]
+                    tests = ["get", "set"] if getattr(args, "sweep", False) else (TESTS if size == 3 else ["set", "get"])
                     for t in tests:
                         # LRANGE_100 and MSET move ~10x more data per request; run fewer.
                         n_t = n // 4 if t in ("lrange_100", "mset") else n
@@ -150,6 +154,7 @@ if __name__ == "__main__":
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--memory-only", action="store_true")
+    ap.add_argument("--sweep", action="store_true", help="pipeline-depth sweep 1/2/4/8/16, GET and SET")
     a = ap.parse_args()
     if a.memory_only:
         mem = memory(a)

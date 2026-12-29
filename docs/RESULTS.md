@@ -35,6 +35,12 @@ the fastest server at 157k/s.
 | LRANGE 100, 16 per trip | 6.19 | 5.55 | 2.59 | 2.32 | 2.58 |
 | MSET 10, 16 per trip | 7.43 | 6.56 | 3.60 | 3.16 | 5.88 |
 
+## Pipeline-depth sweep
+
+A later run at 1, 2, 4, 8 and 16 commands per trip, on a different host, is in
+[`PIPELINE-SWEEP.md`](PIPELINE-SWEEP.md). There Rattle tied Redis up to 8 commands per trip and led only
+at 16, and plain Rust no longer beat Redis.
+
 ## Caveats
 
 - These are toy servers: about 30 commands, no persistence or replication.
